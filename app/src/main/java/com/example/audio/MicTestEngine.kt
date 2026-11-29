@@ -8,7 +8,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import androidx.core.content.ContextCompat
+import com.example.data.NoiseCancellationLevel
 import com.example.data.RecorderSettings
+import com.example.data.VoicePickupRange
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,7 +43,8 @@ data class MicTestUiState(
 
 /**
  * Real pre-recording studio microphone monitor and 5-second voice test engine.
- * Runs the exact same pure 48 kHz SpectralVoiceIsolator + Anti-Heavy Studio EQ chain used in recordings.
+ * Runs the exact same ProAudioEngine (Hardware NS/AEC + ~0.5 ft near-field gate + tanh soft limiter)
+ * and 48 kHz SpectralVoiceIsolator + Anti-Heavy Studio EQ chain used in live gameplay recordings.
  */
 class MicTestEngine(private val context: Context) {
 
@@ -78,24 +81,21 @@ class MicTestEngine(private val context: Context) {
         captureSampleRequested = recordFiveSecondSample
 
         monitorJob = scope.launch {
-            val sampleRate = 48000
-            val minBufBytes = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(4096)
-
-            var audioRecord: AudioRecord? = null
+            val sampleRate = ProAudioEngine.SAMPLE_RATE
+            val proEngine = ProAudioEngine(mediaProjection = null)
 
             try {
-                audioRecord = AudioRecord(
-                    latestSettings.micSource.androidSource,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBufBytes * 4
+                val initSettings = latestSettings
+                proEngine.setupAudioRecords(
+                    recordGameAudio = false,
+                    recordMic = true,
+                    micAudioSource = initSettings.micSource.androidSource,
+                    enableHardwareNs = initSettings.noiseCancellation != NoiseCancellationLevel.OFF,
+                    enableHardwareAec = initSettings.echoReduction || initSettings.gameAudioEnabled
                 )
-                if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+
+                val audioRecord = proEngine.micAudioRecord
+                if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
                     _state.value = _state.value.copy(
                         phase = MicTestPhase.IDLE,
                         errorMessage = "Could not initialize microphone hardware with selected audio source."
@@ -141,11 +141,29 @@ class MicTestEngine(private val context: Context) {
                         pickupRange = s.voicePickupRange
                     )
 
+                    val applyNearFieldGate =
+                        !(s.noiseCancellation == NoiseCancellationLevel.OFF &&
+                            s.voicePickupRange == VoicePickupRange.WIDE)
+                    proEngine.processMicPcm(
+                        micSamples = buffer,
+                        count = frameSamples,
+                        nearFieldThreshold = ProAudioEngine.thresholdForPickupRange(s.voicePickupRange),
+                        applyNearFieldGate = applyNearFieldGate,
+                        vocalBoost = if (s.voiceEnhancementEnabled) 1.12f else 1.0f,
+                        applySoftLimiter = s.clippingProtection
+                    )
+
                     val volumeFactor = if (s.micMuted || !s.micEnabled) 0f else s.micVolume
                     if (volumeFactor != 1.0f) {
                         for (i in 0 until frameSamples) {
                             buffer[i] = (buffer[i] * volumeFactor).toInt().coerceIn(-32768, 32767).toShort()
                         }
+                    }
+
+                    val postGateLevel = if (volumeFactor == 0f) {
+                        0f
+                    } else {
+                        AudioDspProcessor.computeBufferRmsNormalized(buffer, frameSamples)
                     }
 
                     if (capturedShorts != null) {
@@ -157,7 +175,7 @@ class MicTestEngine(private val context: Context) {
                         val progress = capturedCursor.toFloat() / targetSampleCount.toFloat()
                         _state.value = _state.value.copy(
                             inputLevel = meter.inputLevelNormalized,
-                            outputLevel = if (volumeFactor == 0f) 0f else meter.outputLevelNormalized,
+                            outputLevel = postGateLevel,
                             outputDb = if (volumeFactor == 0f) -96f else meter.outputDb,
                             noiseFloorDb = meter.noiseFloorDb,
                             gainReductionDb = meter.gainReductionDb,
@@ -171,7 +189,7 @@ class MicTestEngine(private val context: Context) {
                     } else {
                         _state.value = _state.value.copy(
                             inputLevel = meter.inputLevelNormalized,
-                            outputLevel = if (volumeFactor == 0f) 0f else meter.outputLevelNormalized,
+                            outputLevel = postGateLevel,
                             outputDb = if (volumeFactor == 0f) -96f else meter.outputDb,
                             noiseFloorDb = meter.noiseFloorDb,
                             gainReductionDb = meter.gainReductionDb,
@@ -185,8 +203,7 @@ class MicTestEngine(private val context: Context) {
                     errorMessage = e.localizedMessage ?: "Microphone test failed."
                 )
             } finally {
-                runCatching { audioRecord?.stop() }
-                runCatching { audioRecord?.release() }
+                proEngine.release()
             }
 
             if (captureSampleRequested && recordedSamplePcm != null) {

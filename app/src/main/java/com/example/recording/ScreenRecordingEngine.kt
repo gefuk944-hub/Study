@@ -91,9 +91,11 @@ class ScreenRecordingEngine(
     private var lastVideoPtsUs = 0L
     private var lastAudioPtsUs = 0L
 
+    private val smartVideoEncoder = SmartVideoEncoder()
     private var currentBitrateBps = 0
     private var currentWidth = 1280
     private var currentHeight = 720
+    private var activeTargetFps = 30
     private var videoDrainThread: Thread? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -112,10 +114,8 @@ class ScreenRecordingEngine(
         val s = settings
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val isLandscape = resolveIsLandscape(wm, s.orientationMode)
-        val (w, h) = s.resolution.alignedDimensions(isLandscape)
-        currentWidth = w
-        currentHeight = h
-        currentBitrateBps = (s.effectiveVideoBitrateMbps() * 1_000_000f).roundToInt()
+        val (reqW, reqH) = s.resolution.alignedDimensions(isLandscape)
+        val reqBitrateMbps = s.effectiveVideoBitrateMbps().roundToInt().coerceIn(2, 40)
 
         try {
             mediaProjection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
@@ -126,17 +126,29 @@ class ScreenRecordingEngine(
                 return false
             }
 
-            if (!prepareVideoEncoder(w, h, s.fps.value, currentBitrateBps, s.codec)) {
-                cleanupResources()
-                isRunning.set(false)
-                return false
-            }
+            val requestedProfile = RecordingProfile(
+                width = reqW,
+                height = reqH,
+                fps = s.fps.value,
+                bitrateMbps = reqBitrateMbps,
+                mimeType = s.codec.mimeType
+            )
+            val prepared = smartVideoEncoder.prepareVideoEncoder(requestedProfile)
+            prepared.codec.start()
+
+            videoEncoder = prepared.codec
+            inputSurface = prepared.inputSurface
+            val applied = prepared.appliedProfile
+            currentWidth = applied.width
+            currentHeight = applied.height
+            activeTargetFps = applied.fps
+            currentBitrateBps = applied.bitrateMbps * 1_000_000
 
             val densityDpi = context.resources.displayMetrics.densityDpi
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "ZeroRecorder-Display",
-                w,
-                h,
+                applied.width,
+                applied.height,
                 densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 inputSurface,
@@ -146,7 +158,7 @@ class ScreenRecordingEngine(
 
             recordingStartNano.set(System.nanoTime())
 
-            // Initialize 3-source audio mixer (Game + DSP Mic + Team Voice)
+            // Initialize unified audio mixer (Game + Teammates + Spectral-Isolated Mic)
             val wantsAnyAudio = s.gameAudioEnabled || s.micEnabled || s.teamVoiceEnabled
             if (wantsAnyAudio) {
                 val mixer = ThreeSourceAudioMixer(
@@ -176,21 +188,25 @@ class ScreenRecordingEngine(
                 start()
             }
 
+            val appliedCodecLabel = if (applied.mimeType == VideoCodec.HEVC.mimeType) "HEVC" else "H.264"
             RecordingEngineController.update {
                 it.copy(
                     phase = RecordingPhase.RECORDING,
                     elapsedMs = 0L,
-                    resolutionLabel = "${s.resolution.shortLabel} (${w}x${h})",
-                    activeFps = s.fps.value,
-                    targetFps = s.fps.value,
-                    activeBitrateMbps = currentBitrateBps / 1_000_000f,
-                    codecLabel = s.codec.shortLabel,
+                    resolutionLabel = "${applied.width}×${applied.height}",
+                    activeFps = applied.fps,
+                    targetFps = applied.fps,
+                    activeBitrateMbps = applied.bitrateMbps.toFloat(),
+                    codecLabel = appliedCodecLabel,
                     micMuted = s.micMuted,
                     captureModeLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         "Android Capture Session"
                     } else {
                         "Full Display"
-                    }
+                    },
+                    statusBannerMessage = if (prepared.usedFallback) {
+                        "Encoder auto-adjusted to ${applied.width}×${applied.height} @ ${applied.fps} FPS for smooth capture."
+                    } else it.statusBannerMessage
                 )
             }
             return true
@@ -353,44 +369,6 @@ class ScreenRecordingEngine(
         }
     }
 
-    private fun prepareVideoEncoder(
-        width: Int,
-        height: Int,
-        fps: Int,
-        bitrateBps: Int,
-        codec: VideoCodec
-    ): Boolean {
-        val mime = codec.mimeType
-        return try {
-            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    setInteger(MediaFormat.KEY_LATENCY, 1)
-                }
-            }
-
-            val encoder = MediaCodec.createEncoderByType(mime)
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = encoder.createInputSurface()
-            encoder.start()
-            videoEncoder = encoder
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Primary codec $mime failed; attempting H.264 fallback", e)
-            if (codec != VideoCodec.H264) {
-                prepareVideoEncoder(width, height, fps, bitrateBps, VideoCodec.H264)
-            } else {
-                false
-            }
-        }
-    }
-
     private fun drainVideoLoop() {
         val codec = videoEncoder ?: return
         val bufferInfo = MediaCodec.BufferInfo()
@@ -430,7 +408,7 @@ class ScreenRecordingEngine(
                             val deltaNs = nowNs - fpsWindowStartNs
                             if (deltaNs >= 1_000_000_000L) {
                                 val measuredFps = ((fpsWindowFrames * 1_000_000_000L) / deltaNs).toInt()
-                                    .coerceIn(1, settings.fps.value)
+                                    .coerceIn(1, activeTargetFps)
                                 RecordingEngineController.update {
                                     it.copy(
                                         activeFps = measuredFps,

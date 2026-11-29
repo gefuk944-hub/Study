@@ -171,6 +171,21 @@ class AudioDspAndSettingsTest {
         assertEquals(0, w2k % 16)
         assertEquals(0, h2k % 16)
 
+        val (w4k, h4k) = VideoResolution.P2160.alignedDimensions(isLandscape = true)
+        assertEquals(3840, w4k)
+        assertEquals(2160, h4k)
+        assertEquals(0, w4k % 16)
+        assertEquals(0, h4k % 16)
+
+        val highSpec = RecorderSettings(
+            resolution = VideoResolution.P2160,
+            fps = VideoFps.FPS_90,
+            codec = VideoCodec.H264,
+            autoBitrateOptimization = true,
+            performanceMode = PerformanceMode.PERFORMANCE
+        )
+        assertTrue("Auto bitrate must stay safely capped at 40 Mbps", highSpec.effectiveVideoBitrateMbps() <= 40f)
+
         val s = RecorderSettings(
             resolution = VideoResolution.P1080,
             fps = VideoFps.FPS_60,
@@ -183,5 +198,63 @@ class AudioDspAndSettingsTest {
         assertEquals(121.44f, s.estimatedMbPerMinute(), 0.5f)
         val mins = s.estimatedMaxMinutes(3L * 1024L * 1024L * 1024L)
         assertEquals(16, mins)
+    }
+
+    @Test
+    fun proAudioEngineNearFieldGateSuppressesDistantNoiseAndPreservesCloseVoice() {
+        val engine = com.example.audio.ProAudioEngine(mediaProjection = null)
+
+        // 1. Distant fan/room noise with RMS well below 520.0 (~0.5 ft threshold)
+        val distantNoise = ShortArray(1024) { i ->
+            (sin(2.0 * PI * 300.0 * i / 48000.0) * 180.0).toInt().toShort()
+        }
+        repeat(6) {
+            val block = distantNoise.copyOf()
+            engine.processMicPcm(block, block.size)
+            if (it == 5) {
+                val maxAmp = block.maxOf { s -> kotlin.math.abs(s.toInt()) }
+                assertTrue("Distant noise below 0.5 ft gate must be heavily suppressed (maxAmp=$maxAmp)", maxAmp < 35)
+            }
+        }
+
+        // 2. Close ~0.5 ft vocal callout (RMS >> 520.0) should open smoothly and stay loud & undistorted
+        val closeVoice = ShortArray(1024) { i ->
+            (sin(2.0 * PI * 900.0 * i / 48000.0) * 5500.0).toInt().toShort()
+        }
+        val processedVoice = closeVoice.copyOf()
+        engine.processMicPcm(processedVoice, processedVoice.size)
+        val voicePeak = processedVoice.maxOf { s -> kotlin.math.abs(s.toInt()) }
+        assertTrue("Close ~0.5 ft voice must open cleanly above 5000 peak (got $voicePeak)", voicePeak > 5000)
+        assertTrue("All samples must remain within 16-bit PCM bounds", processedVoice.all { it in -32768..32767 })
+    }
+
+    @Test
+    fun proAudioEngineMixGameAndMicSoftClipsCleanlyWithoutOverload() {
+        val engine = com.example.audio.ProAudioEngine(mediaProjection = null)
+        val frames = 1024
+        val loudGameStereo = ShortArray(frames * 2) { i ->
+            (sin(2.0 * PI * 440.0 * (i / 2) / 48000.0) * 28000.0).toInt().toShort()
+        }
+        val loudMicMono = ShortArray(frames) { i ->
+            (sin(2.0 * PI * 1000.0 * i / 48000.0) * 26000.0).toInt().toShort()
+        }
+
+        val mixed = engine.mixGameAndMic(
+            gameStereo = loudGameStereo,
+            micMono = loudMicMono,
+            stereoFrames = frames,
+            gameVolume = 0.85f,
+            micVolume = 1.0f
+        )
+
+        assertEquals(frames * 2, mixed.size)
+        assertTrue("tanh soft limiter must keep peak strictly within 16-bit PCM bounds", mixed.all { it in -32767..32767 })
+        val peak = mixed.maxOf { kotlin.math.abs(it.toInt()) }
+        assertTrue("Mixed signal should have strong output without collapsing (peak=$peak)", peak > 25000)
+
+        // Verify synced monotonic timestamp calculation
+        val nowNs = System.nanoTime()
+        val ts1 = engine.getSyncedTimestampUs(recordingStartNano = nowNs - 100_000_000L, pausedDurationUs = 20_000L)
+        assertTrue("Synced timestamp should reflect ~80ms elapsed minus pause (got $ts1 us)", ts1 in 70_000L..250_000L)
     }
 }

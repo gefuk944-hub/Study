@@ -297,7 +297,7 @@ fun AudioStudioScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Real-time FFT spectral filter removes fan, AC, and room noise even while you speak (mic only).",
+                            text = "Combines hardware Noise Suppressor & Echo Canceler with FFT spectral filtering and smooth ~0.5 ft gating (mic only).",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )

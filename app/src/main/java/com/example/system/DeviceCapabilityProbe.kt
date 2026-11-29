@@ -97,7 +97,7 @@ object DeviceCapabilityProbe {
             val sizeSupported = if (primaryEncoderCaps != null) {
                 primaryEncoderCaps.isSizeSupported(w, h) || primaryEncoderCaps.isSizeSupported(h, w)
             } else {
-                res != VideoResolution.P1440
+                res != VideoResolution.P1440 && res != VideoResolution.P2160
             }
 
             val reason = when {

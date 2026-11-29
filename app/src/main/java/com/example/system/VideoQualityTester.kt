@@ -3,10 +3,10 @@ package com.example.system
 import android.graphics.Color
 import android.graphics.Paint
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
 import android.view.Surface
 import com.example.data.RecorderSettings
+import com.example.recording.RecordingProfile
+import com.example.recording.SmartVideoEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -22,38 +22,42 @@ data class VideoQualityTestResult(
 )
 
 /**
- * Runs a real 1.5-second hardware MediaCodec encoding benchmark using the user's selected
- * resolution, FPS, codec, and bitrate to verify smooth real-time encoding before gaming.
+ * Runs a real hardware MediaCodec encoding benchmark using SmartVideoEncoder
+ * (VBR, 1s keyframes, real-time priority) to verify smooth real-time encoding before gaming.
  */
 object VideoQualityTester {
 
     suspend fun runBenchmark(settings: RecorderSettings): VideoQualityTestResult =
         withContext(Dispatchers.Default) {
-            val (width, height) = settings.resolution.alignedDimensions(isLandscape = true)
-            val targetFps = settings.fps.value
-            val bitrateBps = (settings.effectiveVideoBitrateMbps() * 1_000_000f).roundToInt()
+            val (reqWidth, reqHeight) = settings.resolution.alignedDimensions(isLandscape = true)
+            val reqFps = settings.fps.value
+            val reqBitrateMbps = settings.effectiveVideoBitrateMbps().roundToInt().coerceIn(2, 40)
 
             var codec: MediaCodec? = null
             var inputSurface: Surface? = null
 
             try {
-                val format = MediaFormat.createVideoFormat(settings.codec.mimeType, width, height).apply {
-                    setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                val smartEncoder = SmartVideoEncoder()
+                val prepared = smartEncoder.prepareVideoEncoder(
+                    RecordingProfile(
+                        width = reqWidth,
+                        height = reqHeight,
+                        fps = reqFps,
+                        bitrateMbps = reqBitrateMbps,
+                        mimeType = settings.codec.mimeType
                     )
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
+                )
+                codec = prepared.codec
+                inputSurface = prepared.inputSurface
+                val applied = prepared.appliedProfile
+                val width = applied.width
+                val height = applied.height
+                val targetFps = applied.fps
+                val codecName = prepared.encoderName
 
-                codec = MediaCodec.createEncoderByType(settings.codec.mimeType)
-                val codecName = codec.name
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                inputSurface = codec.createInputSurface()
                 codec.start()
 
-                val testFrames = (targetFps * 1.2f).roundToInt().coerceIn(24, 72)
+                val testFrames = (targetFps * 1.2f).roundToInt().coerceIn(24, 96)
                 val paint = Paint().apply { isAntiAlias = false }
                 val bufferInfo = MediaCodec.BufferInfo()
 
@@ -64,7 +68,7 @@ object VideoQualityTester {
                     val canvas = inputSurface.lockHardwareCanvas()
                     try {
                         canvas.drawColor(Color.rgb(12, 16, 28))
-                        paint.color = Color.rgb(41, 121, 255)
+                        paint.color = Color.rgb(59, 130, 246)
                         val x = ((frameIdx * 37) % width).toFloat()
                         canvas.drawRect(x, 0f, (x + 120f).coerceAtMost(width.toFloat()), height.toFloat(), paint)
                     } finally {
@@ -100,16 +104,20 @@ object VideoQualityTester {
                 val avgEncodeMs = elapsedMs / testFrames
                 val stable = achievedFps >= targetFps * 0.85f && encodedPackets > 0
 
+                val fallbackNote = if (prepared.usedFallback) {
+                    " Auto-adjusted to safe hardware profile (${width}×${height} @ ${targetFps} FPS, ${applied.bitrateMbps} Mbps)."
+                } else ""
+
                 val verdict = if (stable) {
-                    "Smooth hardware encoding confirmed (${achievedFps.roundToInt()} FPS throughput, ${"%.1f".format(avgEncodeMs)} ms/frame)."
+                    "Smooth VBR hardware encoding confirmed (${achievedFps.roundToInt()} FPS, ${"%.1f".format(avgEncodeMs)} ms/frame).$fallbackNote"
                 } else {
-                    "Encoder struggled at ${settings.resolution.shortLabel} ${targetFps}fps (${achievedFps.roundToInt()} FPS achieved). Consider lowering resolution or enabling Adaptive FPS."
+                    "Encoder reached ${achievedFps.roundToInt()} FPS at ${width}×${height}. Consider lowering resolution or enabling Adaptive FPS.$fallbackNote"
                 }
 
                 VideoQualityTestResult(
                     passed = stable,
                     encoderName = codecName,
-                    resolutionLabel = "${width}x${height}",
+                    resolutionLabel = "${width}×${height}",
                     targetFps = targetFps,
                     achievedFps = achievedFps,
                     avgFrameEncodeMs = avgEncodeMs,
@@ -119,8 +127,8 @@ object VideoQualityTester {
                 VideoQualityTestResult(
                     passed = false,
                     encoderName = settings.codec.displayName,
-                    resolutionLabel = "${width}x${height}",
-                    targetFps = targetFps,
+                    resolutionLabel = "${reqWidth}×${reqHeight}",
+                    targetFps = reqFps,
                     achievedFps = 0f,
                     avgFrameEncodeMs = 0f,
                     summary = "Hardware test failed: ${e.localizedMessage ?: "Unsupported encoder configuration."}"

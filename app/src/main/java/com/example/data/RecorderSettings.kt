@@ -12,7 +12,8 @@ enum class VideoResolution(
     P480("480p", "480p SD", 854, 480, 4),
     P720("720p", "720p HD", 1280, 720, 8),
     P1080("1080p", "1080p Full HD", 1920, 1080, 14),
-    P1440("1440p", "1440p 2K QHD", 2560, 1440, 24);
+    P1440("1440p", "1440p 2K QHD", 2560, 1440, 24),
+    P2160("4K", "4K UHD (2160p)", 3840, 2160, 36);
 
     fun alignedDimensions(isLandscape: Boolean): Pair<Int, Int> {
         val rawW = if (isLandscape) longSide else shortSide
@@ -28,7 +29,8 @@ enum class VideoFps(val value: Int, val label: String) {
     FPS_24(24, "24 FPS"),
     FPS_30(30, "30 FPS"),
     FPS_48(48, "48 FPS"),
-    FPS_60(60, "60 FPS")
+    FPS_60(60, "60 FPS"),
+    FPS_90(90, "90 FPS")
 }
 
 enum class VideoCodec(val mimeType: String, val displayName: String, val shortLabel: String) {
@@ -76,23 +78,23 @@ enum class VoicePickupRange(
     val outsideFloorGain: Float
 ) {
     CLOSE(
-        label = "Close (Voice Only)",
-        shortLabel = "Close",
-        subtitle = "Records only your voice within speaking range and blocks outside/room noise",
+        label = "Close (~0.5 ft)",
+        shortLabel = "Close 0.5ft",
+        subtitle = "Near-field ~0.5 ft smooth voice gate blocks fan, crowd & room noise without cutting words",
         minSpeechDb = -33f,
         outsideFloorGain = 0.002f
     ),
     NORMAL(
         label = "Normal",
         shortLabel = "Normal",
-        subtitle = "Standard handheld distance with strong background noise blocking",
+        subtitle = "Standard handheld distance with smooth background noise blocking",
         minSpeechDb = -39f,
         outsideFloorGain = 0.008f
     ),
     WIDE(
         label = "Wide",
         shortLabel = "Wide",
-        subtitle = "Picks up softer speech; relies mainly on spectral noise removal",
+        subtitle = "Picks up softer speech; relies mainly on spectral & hardware noise removal",
         minSpeechDb = -48f,
         outsideFloorGain = 0.05f
     )
@@ -102,7 +104,7 @@ enum class MicAudioSource(val label: String, val androidSource: Int, val descrip
     MIC(
         "Standard Mic",
         MediaRecorder.AudioSource.MIC,
-        "Clean 48 kHz voice capture without phone-call compression"
+        "Clean 48 kHz wideband capture + hardware NS/AEC & 0.5 ft near-field gate"
     ),
     CAMCORDER(
         "Camcorder",
@@ -115,9 +117,9 @@ enum class MicAudioSource(val label: String, val androidSource: Int, val descrip
         "Minimal OS processing; relies purely on app noise isolation"
     ),
     VOICE_COMMUNICATION(
-        "Voice Call",
+        "Near-Field Voice",
         MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-        "System call mode (can sound thin or heavy on some phones)"
+        "Hardware-tuned ~0.5 ft mouth-to-mic voice focus with DSP"
     )
 }
 
@@ -298,6 +300,7 @@ data class RecorderSettings(
                 VideoFps.FPS_30 -> 0.85f
                 VideoFps.FPS_48 -> 1.05f
                 VideoFps.FPS_60 -> 1.25f
+                VideoFps.FPS_90 -> 1.45f
             }
             val codecFactor = if (codec == VideoCodec.HEVC) 0.78f else 1.0f
             (resolution.recommendedBitrateMbps * fpsFactor * codecFactor)

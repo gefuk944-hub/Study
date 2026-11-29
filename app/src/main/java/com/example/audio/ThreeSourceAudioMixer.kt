@@ -1,12 +1,8 @@
 package com.example.audio
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -16,11 +12,12 @@ import android.os.Build
 import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.data.NoiseCancellationLevel
 import com.example.data.RecorderSettings
+import com.example.data.VoicePickupRange
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
-import kotlin.math.tanh
 
 enum class AudioSourceRuntimeStatus(val label: String) {
     ACTIVE("Active"),
@@ -82,7 +79,6 @@ private class GamePcmRingBuffer(private val capacityShorts: Int) {
     @Synchronized
     fun readExactOrZero(dest: ShortArray, length: Int): Boolean {
         if (count < length) {
-            // Avoid partial-chunk glitching: wait until a full stereo frame is buffered
             dest.fill(0, 0, length)
             return false
         }
@@ -108,19 +104,18 @@ private class GamePcmRingBuffer(private val capacityShorts: Int) {
 }
 
 /**
- * Hardware-Clocked Studio Audio Engine for Zero Recorder.
+ * Hardware-Clocked ProAudioEngine Mixer for Zero Recorder.
  *
- * Key architecture fixes eliminating ALL crackling/gichpich & heavy/warped voice:
- * 1. **Hardware-Clocked Master Capture**: When Microphone is enabled, the mixer loop reads
- *    directly from `micRecord.read(..., READ_BLOCKING)` in exact 1024-sample AAC-LC blocks.
- *    This guarantees 100.00% continuous PCM delivery with ZERO Thread.sleep jitter, ZERO ring
- *    underruns, and ZERO zero-padding glitches on the user's voice!
- * 2. **Pure 48 kHz Software Spectral DSP**: Does NOT attach distorted OEM telephony AudioEffects;
- *    runs our 512-point FFT SpectralVoiceIsolator + Proximity Gate + Anti-Mud Clarity EQ directly
- *    on clean 48 kHz wideband MIC PCM.
- * 3. **Unified Single-Stream Game & Teammates Audio**: Dedicated blocking AudioPlaybackCapture
- *    thread capturing USAGE_GAME + USAGE_MEDIA + USAGE_UNKNOWN + USAGE_VOICE_COMMUNICATION with
- *    zero noise cancellation so footsteps, gunshots, and squad chat stay pristine.
+ * Pipeline:
+ * 1. ProAudioEngine hardware setup: Android 10+ Stereo Game + Teammates capture +
+ *    Near-Field Microphone with Hardware NoiseSuppressor & AcousticEchoCanceler.
+ * 2. Hardware-clocked blocking read in exact 1024-sample AAC-LC blocks (zero jitter / underrun).
+ * 3. Studio Vocal Chain: AudioDspProcessor (110 Hz HPF + 512-pt FFT SpectralVoiceIsolator +
+ *    Anti-Heavy 260 Hz Cut + 3.5 kHz Clarity EQ) -> ProAudioEngine.processMicPcm (~0.5 ft smooth
+ *    near-field gate + tanh soft limiter).
+ * 4. ProAudioEngine.mixGameAndMic: Clean Stereo Game + Mono Mic mix with tanh soft-clip headroom.
+ * 5. ProAudioEngine.getSyncedTimestampUs: Monotonic System.nanoTime() video-clock synchronization
+ *    with drift correction and pause/resume continuity.
  */
 class ThreeSourceAudioMixer(
     private val context: Context,
@@ -131,13 +126,13 @@ class ThreeSourceAudioMixer(
     private val onTelemetryUpdate: (LiveAudioTelemetry) -> Unit
 ) {
     companion object {
-        private const val TAG = "ZeroStudioAudioMixer"
-        const val SAMPLE_RATE = 48000
+        private const val TAG = "ZeroProAudioMixer"
+        const val SAMPLE_RATE = ProAudioEngine.SAMPLE_RATE
         const val CHANNEL_COUNT = 2
         const val BITRATE = 192_000
-        // Exact native AAC-LC frame = 1024 samples/channel (multiple of 256-sample FFT hop!)
         private const val AAC_FRAME_SAMPLES = 1024
         private const val STEREO_FRAME_SHORTS = AAC_FRAME_SAMPLES * CHANNEL_COUNT
+        private const val AAC_FRAME_DURATION_US = (AAC_FRAME_SAMPLES * 1_000_000L) / SAMPLE_RATE
     }
 
     @Volatile
@@ -147,12 +142,10 @@ class ThreeSourceAudioMixer(
     private var isPaused: Boolean = false
 
     private val isRunning = AtomicBoolean(false)
+    private val proAudioEngine = ProAudioEngine(mediaProjection)
 
     private var gameCaptureThread: Thread? = null
     private var mixerThread: Thread? = null
-
-    private var gameRecord: AudioRecord? = null
-    private var micRecord: AudioRecord? = null
     private var audioEncoder: MediaCodec? = null
 
     private val gameRing = GamePcmRingBuffer(STEREO_FRAME_SHORTS * 10)
@@ -170,9 +163,13 @@ class ThreeSourceAudioMixer(
         if (paused) gameRing.clear()
     }
 
-    fun hasAnyActiveSource(): Boolean = gameRecord != null || micRecord != null
+    fun hasAnyActiveSource(): Boolean =
+        proAudioEngine.gameAudioRecord != null || proAudioEngine.micAudioRecord != null
 
-    fun start(recordingStartNanoProvider: () -> Long, pausedDurationUsProvider: () -> Long): Boolean {
+    fun start(
+        recordingStartNanoProvider: () -> Long,
+        pausedDurationUsProvider: () -> Long
+    ): Boolean {
         if (isRunning.getAndSet(true)) return true
 
         val hasMicPerm = ContextCompat.checkSelfPermission(
@@ -180,8 +177,25 @@ class ThreeSourceAudioMixer(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        setupUnifiedGameAndTeamCapture(hasMicPerm)
-        setupStudioMicrophone(hasMicPerm)
+        val s = settings
+        val canCaptureGame = s.gameAudioEnabled &&
+            hasMicPerm &&
+            mediaProjection != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val canCaptureMic = s.micEnabled && hasMicPerm
+
+        val enableHwNs = s.noiseCancellation != NoiseCancellationLevel.OFF
+        val enableHwAec = s.echoReduction || s.gameAudioEnabled
+
+        proAudioEngine.setupAudioRecords(
+            recordGameAudio = canCaptureGame,
+            recordMic = canCaptureMic,
+            micAudioSource = s.micSource.androidSource,
+            enableHardwareNs = enableHwNs,
+            enableHardwareAec = enableHwAec
+        )
+
+        updateInitialStatuses(hasMicPerm, s)
 
         if (!hasAnyActiveSource()) {
             Log.w(TAG, "No audio sources available; continuing video-only")
@@ -198,16 +212,18 @@ class ThreeSourceAudioMixer(
 
         emitTelemetry(0f, 0f)
 
-        // If BOTH mic and game are active, Game runs in its own dedicated blocking producer thread
-        // while Mixer clocks directly from Mic's hardware AudioRecord.read() (zero voice glitches!).
-        if (micRecord != null && gameRecord != null) {
-            val gRec = gameRecord!!
+        val activeGame = proAudioEngine.gameAudioRecord
+        val activeMic = proAudioEngine.micAudioRecord
+
+        // When both Mic and Game are active, Game runs on its own urgent blocking producer thread
+        // while Mixer clocks directly from Mic's hardware AudioRecord.read() (zero voice glitches).
+        if (activeMic != null && activeGame != null) {
             gameCaptureThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                 val buf = ShortArray(STEREO_FRAME_SHORTS)
-                runCatching { gRec.startRecording() }
+                runCatching { activeGame.startRecording() }
                 while (isRunning.get()) {
-                    val read = gRec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
+                    val read = activeGame.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
                     if (read > 0 && !isPaused) {
                         gameRing.write(buf, read)
                     } else if (read < 0) {
@@ -219,136 +235,42 @@ class ThreeSourceAudioMixer(
 
         mixerThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            runHardwareClockedMixLoop()
-        }, "ZeroRec-AudioMixer").apply { start() }
+            runHardwareClockedMixLoop(recordingStartNanoProvider, pausedDurationUsProvider)
+        }, "ZeroRec-ProAudioMixer").apply { start() }
 
         return true
     }
 
-    @SuppressLint("MissingPermission")
-    private fun setupUnifiedGameAndTeamCapture(hasMicPerm: Boolean) {
-        val s = settings
+    private fun updateInitialStatuses(hasMicPerm: Boolean, s: RecorderSettings) {
         if (!s.gameAudioEnabled) {
             gameStatus = AudioSourceRuntimeStatus.DISABLED
             teamVoiceNote = "Game & Teammates audio is turned off."
-            return
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             gameStatus = AudioSourceRuntimeStatus.UNSUPPORTED_ANDROID_VERSION
             teamVoiceNote = "Internal Game & Teammate audio requires Android 10 (API 29) or newer."
-            return
-        }
-        if (mediaProjection == null) {
-            gameStatus = AudioSourceRuntimeStatus.DISABLED
-            return
-        }
-        if (!hasMicPerm) {
+        } else if (!hasMicPerm) {
             gameStatus = AudioSourceRuntimeStatus.PERMISSION_MISSING
             teamVoiceNote = "Android requires Microphone permission for internal Game Audio capture."
-            return
-        }
-
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(STEREO_FRAME_SHORTS * 4)
-
-        val stereoFormat = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(SAMPLE_RATE)
-            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-            .build()
-
-        val unifiedConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-            .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-            .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-            .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
-            .build()
-
-        var record = tryBuildPlaybackRecord(stereoFormat, minBuf * 3, unifiedConfig)
-        if (record != null) {
-            gameRecord = record
-            gameStatus = if (s.gameAudioMuted) AudioSourceRuntimeStatus.MUTED else AudioSourceRuntimeStatus.COMBINED_WITH_GAME
-            teamVoiceNote = "Capturing Game Audio + Teammate Voice Chat together in 48 kHz Stereo."
-            return
-        }
-
-        val gameOnlyConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-            .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-            .build()
-
-        record = tryBuildPlaybackRecord(stereoFormat, minBuf * 3, gameOnlyConfig)
-        if (record != null) {
-            gameRecord = record
-            gameStatus = if (s.gameAudioMuted) AudioSourceRuntimeStatus.MUTED else AudioSourceRuntimeStatus.ACTIVE
-            teamVoiceNote = "Internal Game Audio active (OEM restricts OS voice-call playback capture)."
+        } else if (proAudioEngine.gameAudioRecord != null) {
+            gameStatus = when {
+                s.gameAudioMuted -> AudioSourceRuntimeStatus.MUTED
+                proAudioEngine.capturesVoiceChatUsage -> AudioSourceRuntimeStatus.COMBINED_WITH_GAME
+                else -> AudioSourceRuntimeStatus.ACTIVE
+            }
+            teamVoiceNote = proAudioEngine.gameCaptureModeNote
         } else {
             gameStatus = AudioSourceRuntimeStatus.NO_SIGNAL_OR_BLOCKED
-            teamVoiceNote = "Could not initialize internal audio capture on this device."
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun tryBuildPlaybackRecord(
-        format: AudioFormat,
-        bufferSizeBytes: Int,
-        config: AudioPlaybackCaptureConfiguration
-    ): AudioRecord? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        val rec = runCatching {
-            AudioRecord.Builder()
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferSizeBytes)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
-        }.getOrNull()
-        return if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-            rec
-        } else {
-            runCatching { rec?.release() }
-            null
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun setupStudioMicrophone(hasMicPerm: Boolean) {
-        val s = settings
-        if (!s.micEnabled) {
-            micStatus = AudioSourceRuntimeStatus.DISABLED
-            return
-        }
-        if (!hasMicPerm) {
-            micStatus = AudioSourceRuntimeStatus.PERMISSION_MISSING
-            return
+            teamVoiceNote = proAudioEngine.gameCaptureModeNote.ifBlank {
+                "Could not initialize internal audio capture on this device."
+            }
         }
 
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(AAC_FRAME_SAMPLES * 4)
-
-        val candidateMic = runCatching {
-            AudioRecord(
-                s.micSource.androidSource,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 4
-            )
-        }.getOrNull()
-
-        if (candidateMic != null && candidateMic.state == AudioRecord.STATE_INITIALIZED) {
-            micRecord = candidateMic
-            micStatus = if (s.micMuted) AudioSourceRuntimeStatus.MUTED else AudioSourceRuntimeStatus.ACTIVE
-        } else {
-            runCatching { candidateMic?.release() }
-            micStatus = AudioSourceRuntimeStatus.NO_SIGNAL_OR_BLOCKED
+        micStatus = when {
+            !s.micEnabled -> AudioSourceRuntimeStatus.DISABLED
+            !hasMicPerm -> AudioSourceRuntimeStatus.PERMISSION_MISSING
+            proAudioEngine.micAudioRecord == null -> AudioSourceRuntimeStatus.NO_SIGNAL_OR_BLOCKED
+            s.micMuted -> AudioSourceRuntimeStatus.MUTED
+            else -> AudioSourceRuntimeStatus.ACTIVE
         }
     }
 
@@ -374,16 +296,20 @@ class ThreeSourceAudioMixer(
         }
     }
 
-    private fun runHardwareClockedMixLoop() {
+    private fun runHardwareClockedMixLoop(
+        recordingStartNanoProvider: () -> Long,
+        pausedDurationUsProvider: () -> Long
+    ) {
         val gameBuf = ShortArray(STEREO_FRAME_SHORTS)
         val micBuf = ShortArray(AAC_FRAME_SAMPLES)
+        val mixedShorts = ShortArray(STEREO_FRAME_SHORTS)
         val mixedBytes = ByteArray(STEREO_FRAME_SHORTS * 2)
 
         val dsp = AudioDspProcessor(SAMPLE_RATE)
         val bufferInfo = MediaCodec.BufferInfo()
 
-        val activeMic = micRecord
-        val activeGame = gameRecord
+        val activeMic = proAudioEngine.micAudioRecord
+        val activeGame = proAudioEngine.gameAudioRecord
 
         if (activeMic != null) {
             runCatching { activeMic.startRecording() }
@@ -391,7 +317,10 @@ class ThreeSourceAudioMixer(
             runCatching { activeGame.startRecording() }
         }
 
-        var totalSamplesEncoded = 0L
+        var audioBasePtsUs = -1L
+        var framesSinceAnchor = 0L
+        var lastAudioPtsUs = -1L
+        var wasPaused = false
         var telemetryTick = 0
         var smoothDuckGain = 1.0f
 
@@ -400,7 +329,7 @@ class ThreeSourceAudioMixer(
                 var micHasFrame = false
                 var gameHasFrame = false
 
-                // Master hardware clock: read exact 1024-sample block directly from primary AudioRecord!
+                // Master hardware clock: read exact 1024-sample block directly from primary AudioRecord
                 if (activeMic != null) {
                     val read = readFullyBlocking(activeMic, micBuf, AAC_FRAME_SAMPLES)
                     if (read <= 0) break
@@ -420,15 +349,17 @@ class ThreeSourceAudioMixer(
                 }
 
                 if (isPaused) {
+                    wasPaused = true
                     if (telemetryTick++ % 5 == 0) emitTelemetry(0f, 0f)
                     continue
                 }
 
                 val s = settings
 
-                // 1. Process Microphone with SpectralVoiceIsolator + Anti-Heavy Studio EQ
+                // 1. Studio Mic Chain: AudioDspProcessor (HPF + Spectral FFT + Anti-Mud Clarity EQ)
+                //    followed by ProAudioEngine.processMicPcm (~0.5 ft smooth near-field gate + tanh limiter)
                 val micActive = micHasFrame && s.micEnabled && !s.micMuted
-                val micMeter = if (micActive) {
+                val micOutLevel = if (micActive) {
                     dsp.processMicBufferInPlace(
                         samples = micBuf,
                         sampleCount = AAC_FRAME_SAMPLES,
@@ -441,9 +372,24 @@ class ThreeSourceAudioMixer(
                         clippingProtection = s.clippingProtection,
                         pickupRange = s.voicePickupRange
                     )
+
+                    val applyNearFieldGate =
+                        !(s.noiseCancellation == NoiseCancellationLevel.OFF &&
+                            s.voicePickupRange == VoicePickupRange.WIDE)
+                    proAudioEngine.processMicPcm(
+                        micSamples = micBuf,
+                        count = AAC_FRAME_SAMPLES,
+                        nearFieldThreshold = ProAudioEngine.thresholdForPickupRange(s.voicePickupRange),
+                        applyNearFieldGate = applyNearFieldGate,
+                        vocalBoost = if (s.voiceEnhancementEnabled) 1.12f else 1.0f,
+                        applySoftLimiter = s.clippingProtection
+                    )
+
+                    AudioDspProcessor.computeBufferRmsNormalized(micBuf, AAC_FRAME_SAMPLES)
                 } else {
                     micBuf.fill(0)
-                    DspMeterResult(0f, 0f, -96f, -96f, -96f, 0f, false)
+                    proAudioEngine.resetGate()
+                    0f
                 }
 
                 // 2. Measure untouched Game & Teammates Stereo RMS
@@ -453,18 +399,22 @@ class ThreeSourceAudioMixer(
                 } else 0f
 
                 if (activeMic != null) {
-                    micStatus = if (s.micMuted || !s.micEnabled) AudioSourceRuntimeStatus.MUTED else AudioSourceRuntimeStatus.ACTIVE
-                }
-                if (activeGame != null) {
-                    gameStatus = if (s.gameAudioMuted || !s.gameAudioEnabled) {
+                    micStatus = if (s.micMuted || !s.micEnabled) {
                         AudioSourceRuntimeStatus.MUTED
                     } else {
-                        AudioSourceRuntimeStatus.COMBINED_WITH_GAME
+                        AudioSourceRuntimeStatus.ACTIVE
+                    }
+                }
+                if (activeGame != null) {
+                    gameStatus = when {
+                        s.gameAudioMuted || !s.gameAudioEnabled -> AudioSourceRuntimeStatus.MUTED
+                        proAudioEngine.capturesVoiceChatUsage -> AudioSourceRuntimeStatus.COMBINED_WITH_GAME
+                        else -> AudioSourceRuntimeStatus.ACTIVE
                     }
                 }
 
                 // 3. Smart Voice Balance: smoothly duck game audio slightly while user speaks
-                val userSpeaking = micMeter.outputLevelNormalized > 0.16f
+                val userSpeaking = micOutLevel > 0.16f
                 val targetDuck = if (s.smartVoiceBalance && userSpeaking) 0.72f else 1.0f
                 val duckCoeff = if (targetDuck < smoothDuckGain) 0.22f else 0.045f
                 smoothDuckGain += duckCoeff * (targetDuck - smoothDuckGain)
@@ -472,73 +422,87 @@ class ThreeSourceAudioMixer(
                 val gameGain = if (gameActive) s.gameAudioVolume * smoothDuckGain else 0f
                 val micGain = if (micActive) s.micVolume else 0f
 
-                // 4. Clean 32-bit float Stereo Mix + Soft-Knee Master Limiter
-                for (f in 0 until AAC_FRAME_SAMPLES) {
-                    val stereoIdx = f * 2
-                    val gL = (gameBuf[stereoIdx] / 32768f) * gameGain
-                    val gR = (gameBuf[stereoIdx + 1] / 32768f) * gameGain
-                    val m = (micBuf[f] / 32768f) * micGain
+                // 4. ProAudioEngine Stereo Game + Mono Mic Mix with tanh soft-clip protection
+                proAudioEngine.mixGameAndMic(
+                    gameStereo = gameBuf,
+                    micMono = micBuf,
+                    stereoFrames = AAC_FRAME_SAMPLES,
+                    gameVolume = gameGain,
+                    micVolume = micGain,
+                    applySoftLimiter = s.clippingProtection,
+                    outBuffer = mixedShorts
+                )
 
-                    var mixL = gL + m
-                    var mixR = gR + m
-
-                    if (s.clippingProtection) {
-                        mixL = softLimit(mixL)
-                        mixR = softLimit(mixR)
-                    } else {
-                        mixL = mixL.coerceIn(-1f, 1f)
-                        mixR = mixR.coerceIn(-1f, 1f)
-                    }
-
-                    val outL = (mixL * 32767f).toInt().coerceIn(-32768, 32767)
-                    val outR = (mixR * 32767f).toInt().coerceIn(-32768, 32767)
-
-                    val byteIdx = stereoIdx * 2
-                    mixedBytes[byteIdx] = (outL and 0xFF).toByte()
-                    mixedBytes[byteIdx + 1] = ((outL ushr 8) and 0xFF).toByte()
-                    mixedBytes[byteIdx + 2] = (outR and 0xFF).toByte()
-                    mixedBytes[byteIdx + 3] = ((outR ushr 8) and 0xFF).toByte()
+                for (i in 0 until STEREO_FRAME_SHORTS) {
+                    val sample = mixedShorts[i].toInt()
+                    val bIdx = i * 2
+                    mixedBytes[bIdx] = (sample and 0xFF).toByte()
+                    mixedBytes[bIdx + 1] = ((sample ushr 8) and 0xFF).toByte()
                 }
 
-                // 5. Encode exact 1024-sample frame with pure monotonic sample-clock PTS
+                // 5. Video-clocked synced PTS via ProAudioEngine.getSyncedTimestampUs
+                val startNano = recordingStartNanoProvider()
+                val pausedUs = pausedDurationUsProvider()
+                val wallSyncedUs = proAudioEngine.getSyncedTimestampUs(startNano, pausedUs)
+
+                if (audioBasePtsUs < 0L || wasPaused) {
+                    audioBasePtsUs = if (lastAudioPtsUs >= 0L) {
+                        maxOf(wallSyncedUs, lastAudioPtsUs + AAC_FRAME_DURATION_US)
+                    } else {
+                        wallSyncedUs
+                    }
+                    framesSinceAnchor = 0L
+                    wasPaused = false
+                }
+
+                var candidatePtsUs =
+                    audioBasePtsUs + (framesSinceAnchor * AAC_FRAME_SAMPLES * 1_000_000L) / SAMPLE_RATE
+                // Re-anchor smoothly only if drift exceeds 65ms (e.g. OS scheduling hiccup)
+                if (abs(wallSyncedUs - candidatePtsUs) > 65_000L) {
+                    audioBasePtsUs = maxOf(wallSyncedUs, lastAudioPtsUs + AAC_FRAME_DURATION_US)
+                    framesSinceAnchor = 0L
+                    candidatePtsUs = audioBasePtsUs
+                }
+                val ptsUs = if (lastAudioPtsUs >= 0L) {
+                    maxOf(candidatePtsUs, lastAudioPtsUs + 1000L)
+                } else {
+                    candidatePtsUs.coerceAtLeast(0L)
+                }
+                lastAudioPtsUs = ptsUs
+                framesSinceAnchor++
+
                 val codec = audioEncoder ?: break
                 val inputIndex = codec.dequeueInputBuffer(15_000L)
                 if (inputIndex >= 0) {
                     val inputBuffer = codec.getInputBuffer(inputIndex)
                     inputBuffer?.clear()
                     inputBuffer?.put(mixedBytes)
-
-                    val ptsUs = (totalSamplesEncoded * 1_000_000L) / SAMPLE_RATE
-                    totalSamplesEncoded += AAC_FRAME_SAMPLES
                     codec.queueInputBuffer(inputIndex, 0, mixedBytes.size, ptsUs, 0)
                 }
 
                 drainEncoder(codec, bufferInfo, endOfStream = false)
 
                 if (telemetryTick++ % 3 == 0) {
-                    emitTelemetry(gameLevel = gameLevel, micLevel = micMeter.outputLevelNormalized)
+                    emitTelemetry(gameLevel = gameLevel, micLevel = micOutLevel)
                 }
             }
 
             audioEncoder?.let { codec ->
                 val inIdx = codec.dequeueInputBuffer(15_000L)
                 if (inIdx >= 0) {
-                    val ptsUs = (totalSamplesEncoded * 1_000_000L) / SAMPLE_RATE
-                    codec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    val eosPtsUs = (lastAudioPtsUs + AAC_FRAME_DURATION_US).coerceAtLeast(0L)
+                    codec.queueInputBuffer(inIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 }
                 drainEncoder(codec, bufferInfo, endOfStream = true)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error in hardware-clocked studio audio loop", e)
+            Log.e(TAG, "Error in ProAudioEngine hardware-clocked audio loop", e)
         } finally {
             releaseAll()
             emitTelemetry(0f, 0f)
         }
     }
 
-    /**
-     * Guarantees a complete targetShorts block is read from AudioRecord with zero partial gaps.
-     */
     private fun readFullyBlocking(rec: AudioRecord, dest: ShortArray, targetShorts: Int): Int {
         var filled = 0
         while (filled < targetShorts && isRunning.get()) {
@@ -579,13 +543,6 @@ class ThreeSourceAudioMixer(
         }
     }
 
-    private fun softLimit(x: Float): Float {
-        val a = abs(x)
-        if (a <= 0.89f) return x
-        val limited = 0.89f + 0.09f * tanh(((a - 0.89f) / 0.09f).toDouble()).toFloat()
-        return if (x < 0f) -limited else limited
-    }
-
     private fun emitTelemetry(gameLevel: Float, micLevel: Float) {
         onTelemetryUpdate(
             LiveAudioTelemetry(
@@ -602,8 +559,8 @@ class ThreeSourceAudioMixer(
 
     fun stop() {
         isRunning.set(false)
-        runCatching { gameRecord?.stop() }
-        runCatching { micRecord?.stop() }
+        runCatching { proAudioEngine.gameAudioRecord?.stop() }
+        runCatching { proAudioEngine.micAudioRecord?.stop() }
         runCatching { gameCaptureThread?.join(800) }
         runCatching { mixerThread?.join(1500) }
         gameCaptureThread = null
@@ -612,9 +569,10 @@ class ThreeSourceAudioMixer(
     }
 
     private fun releaseAll() {
-        runCatching { gameRecord?.release() }; gameRecord = null
-        runCatching { micRecord?.release() }; micRecord = null
-        runCatching { audioEncoder?.stop() }; runCatching { audioEncoder?.release() }; audioEncoder = null
+        proAudioEngine.release()
+        runCatching { audioEncoder?.stop() }
+        runCatching { audioEncoder?.release() }
+        audioEncoder = null
         gameRing.clear()
     }
 }

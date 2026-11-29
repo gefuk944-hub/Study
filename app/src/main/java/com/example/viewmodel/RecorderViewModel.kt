@@ -232,6 +232,7 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
         val caps = _capabilities.value
         updateSettings { s ->
             val lowerRes = when (s.resolution) {
+                VideoResolution.P2160 -> VideoResolution.P1440
                 VideoResolution.P1440 -> VideoResolution.P1080
                 VideoResolution.P1080 -> VideoResolution.P720
                 else -> s.resolution
