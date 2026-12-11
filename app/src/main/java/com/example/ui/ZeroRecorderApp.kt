@@ -74,6 +74,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.overlay.FloatingControlService
 import com.example.recording.RecordingPhase
 import com.example.ui.screens.AdvancedSettingsScreen
 import com.example.ui.screens.AudioStudioScreen
@@ -145,10 +146,21 @@ fun ZeroRecorderApp(
     var libraryInitialTab by remember { mutableIntStateOf(0) }
     var pendingProjectionAction by remember { mutableStateOf<String?>(null) }
 
-    // Refresh permissions & gallery whenever user returns from system settings or another app
+    // Refresh permissions & gallery on resume, and restore floating widget on app launch/foreground
+    var restoreRequestedForLaunch by remember { mutableStateOf(true) }
+
+    LaunchedEffect(restoreRequestedForLaunch, settings.floatingControlEnabled, permissions.hasOverlay) {
+        if (restoreRequestedForLaunch && settings.floatingControlEnabled && permissions.hasOverlay) {
+            FloatingControlService.restoreIfEnabled(context, floatingSettingEnabled = true)
+            restoreRequestedForLaunch = false
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
+            if (event == Lifecycle.Event.ON_START) {
+                restoreRequestedForLaunch = true
+            } else if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshPermissions()
                 viewModel.refreshMediaLibrary()
             }
@@ -186,7 +198,7 @@ fun ZeroRecorderApp(
         pendingProjectionAction = action
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
         } else {
             mgr.createScreenCaptureIntent()
         }

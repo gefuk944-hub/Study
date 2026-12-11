@@ -273,7 +273,12 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
         val caps = _capabilities.value
         if (!caps.isResolutionSupported(res)) return
         updateSettings { current ->
-            val safeFps = if (caps.isFpsSupported(res, current.fps)) current.fps else VideoFps.FPS_30
+            val safeFps = when {
+                caps.isFpsSupported(res, current.fps) -> current.fps
+                current.fps.value > 60 && caps.isFpsSupported(res, VideoFps.FPS_60) -> VideoFps.FPS_60
+                caps.isFpsSupported(res, VideoFps.FPS_30) -> VideoFps.FPS_30
+                else -> caps.recommendedFps
+            }
             current.copy(
                 resolution = res,
                 fps = safeFps,
@@ -285,7 +290,7 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
     fun selectFps(fps: VideoFps) {
         val caps = _capabilities.value
         val res = settings.value.resolution
-        if (!caps.isFpsSupported(res, fps)) return
+        if (caps.isFpsLockedOn4K(res, fps) || !caps.isFpsSupported(res, fps)) return
         updateSettings { it.copy(fps = fps, qualityPreset = QualityPreset.CUSTOM) }
     }
 

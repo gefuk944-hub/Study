@@ -71,6 +71,7 @@ class SettingsRepository(private val context: Context) {
         val FLOATING_ENABLED = booleanPreferencesKey("floating_enabled")
         val FLOATING_COMPACT = booleanPreferencesKey("floating_compact")
         val FLOATING_OPACITY = floatPreferencesKey("floating_opacity")
+        val FLOATING_LOGO_SCALE_PERCENT = intPreferencesKey("floating_logo_scale_percent")
         val FLOATING_SIZE = stringPreferencesKey("floating_size")
         val HIDE_FLOATING_RECORDING = booleanPreferencesKey("hide_floating_recording")
 
@@ -216,7 +217,8 @@ class SettingsRepository(private val context: Context) {
             customVoiceEnhancement = prefs[Keys.CUSTOM_VOICE_ENH] ?: defaults.customVoiceEnhancement,
             floatingControlEnabled = prefs[Keys.FLOATING_ENABLED] ?: defaults.floatingControlEnabled,
             floatingCompactMode = prefs[Keys.FLOATING_COMPACT] ?: defaults.floatingCompactMode,
-            floatingOpacity = (prefs[Keys.FLOATING_OPACITY] ?: defaults.floatingOpacity).coerceIn(0.3f, 1f),
+            floatingOpacity = (prefs[Keys.FLOATING_OPACITY] ?: defaults.floatingOpacity).coerceIn(0.20f, 1.0f),
+            floatingLogoScalePercent = (prefs[Keys.FLOATING_LOGO_SCALE_PERCENT] ?: defaults.floatingLogoScalePercent).coerceIn(70, 140),
             floatingSize = enumOrDefault(prefs[Keys.FLOATING_SIZE], defaults.floatingSize),
             hideFloatingWhileRecording = prefs[Keys.HIDE_FLOATING_RECORDING] ?: defaults.hideFloatingWhileRecording,
             countdownSeconds = prefs[Keys.COUNTDOWN_SECONDS] ?: defaults.countdownSeconds,
@@ -279,7 +281,8 @@ class SettingsRepository(private val context: Context) {
 
         prefs[Keys.FLOATING_ENABLED] = s.floatingControlEnabled
         prefs[Keys.FLOATING_COMPACT] = s.floatingCompactMode
-        prefs[Keys.FLOATING_OPACITY] = s.floatingOpacity
+        prefs[Keys.FLOATING_OPACITY] = s.floatingOpacity.coerceIn(0.20f, 1.0f)
+        prefs[Keys.FLOATING_LOGO_SCALE_PERCENT] = s.floatingLogoScalePercent.coerceIn(70, 140)
         prefs[Keys.FLOATING_SIZE] = s.floatingSize.name
         prefs[Keys.HIDE_FLOATING_RECORDING] = s.hideFloatingWhileRecording
 

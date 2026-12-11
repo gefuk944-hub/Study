@@ -45,12 +45,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.data.FloatingPanelSize
+import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.MediaStoreRepository
 import com.example.data.MicAudioSource
 import com.example.data.RecorderSettings
@@ -142,48 +152,138 @@ fun AdvancedSettingsScreen(
                         accentColor = NeonViolet
                     )
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Instant Live Preview of Floating Widget (App Logo + Live Timer inside capsule)
+                    val opacityPercent = (settings.floatingOpacity * 100f).roundToInt().coerceIn(20, 100)
+                    val scalePercent = settings.floatingLogoScalePercent.coerceIn(70, 140)
+                    val bubbleDp = settings.floatingBubbleDiameterDp()
+                    val scaleFactor = settings.floatingScaleFactor()
+                    val previewTimerSp = (12f * scaleFactor).coerceIn(10f, 15f)
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("floating_widget_live_preview"),
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianVoid,
+                        border = BorderStroke(1.dp, CarbonBorder.copy(alpha = 0.65f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                "Live Preview",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                modifier = Modifier.alpha(opacityPercent / 100f),
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0xFF121417),
+                                border = BorderStroke(1.dp, Color(0xFF2A303A))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(
+                                        horizontal = (6f * scaleFactor).coerceIn(4f, 10f).dp,
+                                        vertical = (4f * scaleFactor).coerceIn(3f, 8f).dp
+                                    ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy((8f * scaleFactor).coerceIn(5f, 12f).dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(bubbleDp.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF121417)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Image(
+                                            painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                                            contentDescription = "Zero Recorder Floating Logo Preview",
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy((5f * scaleFactor).coerceIn(4f, 8f).dp),
+                                        modifier = Modifier.padding(end = (6f * scaleFactor).coerceIn(4f, 10f).dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size((7.5f * scaleFactor).coerceIn(6f, 10f).dp)
+                                                .clip(CircleShape)
+                                                .background(RecordCrimson)
+                                        )
+                                        Text(
+                                            text = "01:24",
+                                            color = Color(0xFFF4F6F8),
+                                            fontSize = previewTimerSp.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                "Tap close inside pill to dock to edge • Long-press & drag to bottom X to dismiss",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Panel Transparency", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                        Text("Floating Opacity", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                         Text(
-                            "${(settings.floatingOpacity * 100).roundToInt()}%",
+                            "$opacityPercent%",
                             style = MaterialTheme.typography.labelMedium,
                             color = CyberCyan
                         )
                     }
                     Slider(
-                        value = settings.floatingOpacity,
-                        onValueChange = { alpha -> onUpdateSettings { it.copy(floatingOpacity = alpha) } },
-                        valueRange = 0.30f..1.0f,
+                        value = settings.floatingOpacity.coerceIn(0.20f, 1.0f),
+                        onValueChange = { alpha ->
+                            val snapped = (alpha * 100f).roundToInt().coerceIn(20, 100) / 100f
+                            onUpdateSettings { it.copy(floatingOpacity = snapped) }
+                        },
+                        valueRange = 0.20f..1.0f,
                         colors = SliderDefaults.colors(thumbColor = ElectricBlue, activeTrackColor = ElectricBlue),
                         modifier = Modifier.testTag("floating_opacity_slider")
                     )
 
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text("Panel Size", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                    Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        FloatingPanelSize.entries.forEach { sz ->
-                            FilterChip(
-                                selected = settings.floatingSize == sz,
-                                onClick = { onUpdateSettings { it.copy(floatingSize = sz) } },
-                                label = { Text(sz.label) },
-                                modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = ElectricBlue,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = CarbonSurfaceHigh,
-                                    labelColor = TextSecondary
-                                )
-                            )
-                        }
+                        Text("Floating Logo & Widget Size", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                        Text(
+                            "$scalePercent% (${bubbleDp.roundToInt()}dp)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CyberCyan
+                        )
                     }
+                    Slider(
+                        value = scalePercent.toFloat(),
+                        onValueChange = { pct ->
+                            val clamped = pct.roundToInt().coerceIn(70, 140)
+                            onUpdateSettings { it.copy(floatingLogoScalePercent = clamped) }
+                        },
+                        valueRange = 70f..140f,
+                        colors = SliderDefaults.colors(thumbColor = ElectricBlue, activeTrackColor = ElectricBlue),
+                        modifier = Modifier.testTag("floating_size_slider")
+                    )
                 }
             }
 

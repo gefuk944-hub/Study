@@ -257,4 +257,53 @@ class AudioDspAndSettingsTest {
         val ts1 = engine.getSyncedTimestampUs(recordingStartNano = nowNs - 100_000_000L, pausedDurationUs = 20_000L)
         assertTrue("Synced timestamp should reflect ~80ms elapsed minus pause (got $ts1 us)", ts1 in 70_000L..250_000L)
     }
+
+    @Test
+    fun smartVideoEncoderLocks90FpsOnlyOn4KAndAllows4K60() {
+        // 4K allows 30 & 60 FPS, strictly locks 90 FPS down to 60
+        assertEquals(30, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(3840, 2160, 30))
+        assertEquals(60, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(3840, 2160, 60))
+        assertEquals(60, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(3840, 2160, 90))
+        assertEquals(60, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(2160, 3840, 90))
+
+        // 2K, 1080p, 720p allow 90 FPS
+        assertEquals(90, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(2560, 1440, 90))
+        assertEquals(90, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(1920, 1080, 90))
+        assertEquals(90, com.example.recording.SmartVideoEncoder.enforce4KFrameRateRule(1280, 720, 90))
+
+        // Live timer formatting (MM:SS and HH:MM:SS)
+        assertEquals("00:00", com.example.recording.RecordingSessionState(elapsedMs = 0L).formattedTimer)
+        assertEquals("01:05", com.example.recording.RecordingSessionState(elapsedMs = 65_400L).formattedTimer)
+        assertEquals("01:02:03", com.example.recording.RecordingSessionState(elapsedMs = 3_723_000L).formattedTimer)
+    }
+
+    @Test
+    fun floatingWidgetScalingAndOpacitySettingsAreBounded() {
+        val defaults = RecorderSettings()
+        assertEquals(0.90f, defaults.floatingOpacity, 0.001f)
+        assertEquals(100, defaults.floatingLogoScalePercent)
+        assertEquals(1.0f, defaults.floatingScaleFactor(), 0.001f)
+
+        // 70% -> 38dp, 100% -> ~49.14dp, 140% -> 64dp
+        val minScale = RecorderSettings(floatingLogoScalePercent = 70)
+        assertEquals(38f, minScale.floatingBubbleDiameterDp(), 0.05f)
+        assertEquals(0.70f, minScale.floatingScaleFactor(), 0.001f)
+
+        val defaultScale = RecorderSettings(floatingLogoScalePercent = 100)
+        assertEquals(49.14f, defaultScale.floatingBubbleDiameterDp(), 0.1f)
+
+        val maxScale = RecorderSettings(floatingLogoScalePercent = 140)
+        assertEquals(64f, maxScale.floatingBubbleDiameterDp(), 0.05f)
+        assertEquals(1.40f, maxScale.floatingScaleFactor(), 0.001f)
+
+        // Out-of-bounds values clamp safely within 70%..140% (38dp..64dp)
+        val underMin = RecorderSettings(floatingLogoScalePercent = 20)
+        assertEquals(38f, underMin.floatingBubbleDiameterDp(), 0.05f)
+        assertEquals(0.70f, underMin.floatingScaleFactor(), 0.001f)
+
+        val overMax = RecorderSettings(floatingLogoScalePercent = 250)
+        assertEquals(64f, overMax.floatingBubbleDiameterDp(), 0.05f)
+        assertEquals(1.40f, overMax.floatingScaleFactor(), 0.001f)
+    }
 }
+

@@ -5,7 +5,6 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.projection.MediaProjection
@@ -16,6 +15,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.util.Log
@@ -44,11 +45,13 @@ data class RecordingStopSummary(
 )
 
 /**
- * Native hardware-accelerated screen recording engine combining:
- * - MediaProjection + VirtualDisplay -> Surface -> Hardware H.264/HEVC MediaCodec
- * - ThreeSourceAudioMixer (Game Audio + DSP Mic + Teammate Voice) -> AAC MediaCodec
- * - Synchronized MediaMuxer writing directly into Android Gallery (Movies/ZeroRecorder/)
- * - Seamless Pause/Resume timestamp compensation, live adaptive bitrate, and safe recovery on interruption.
+ * Ultra-lightweight hardware-accelerated screen recording engine:
+ * - Direct GPU Surface-to-Surface pipeline: VirtualDisplay (AUTO_MIRROR) -> Hardware MediaCodec input Surface
+ * - Unified monotonic System.nanoTime() / 1000L PTS clock shared with ProAudioEngine for zero A/V drift
+ * - Monotonic SystemClock.elapsedRealtime() live timer with exact pause/resume compensation
+ * - Resilient MediaProjection.Callback: ignores transient screenshot visibility/resize callbacks;
+ *   only stops when user taps Stop or system explicitly revokes MediaProjection via onStop()
+ * - Real-time PowerManager.OnThermalStatusChangedListener (API 29+) dynamic bitrate scaling to prevent overheating
  */
 class ScreenRecordingEngine(
     private val context: Context,
@@ -83,24 +86,51 @@ class ScreenRecordingEngine(
     private var expectsAudioTrack = false
     private var muxerStarted = false
 
+    // Monotonic hardware clocks:
+    // 1) System.nanoTime() for microsecond A/V MediaMuxer presentation timestamps
     private val recordingStartNano = AtomicLong(0L)
     private val pauseStartNano = AtomicLong(0L)
     private val totalPausedUs = AtomicLong(0L)
+
+    // 2) SystemClock.elapsedRealtime() for real live UI/notification/floating timer (never faked)
+    private val recordingStartElapsedMs = AtomicLong(0L)
+    private val pauseStartElapsedMs = AtomicLong(0L)
+    private val totalPausedMs = AtomicLong(0L)
+
     private val bytesWritten = AtomicLong(0L)
     private var videoFramesEncoded = 0L
-    private var lastVideoPtsUs = 0L
-    private var lastAudioPtsUs = 0L
+    private var lastVideoPtsUs = -1L
+    private var lastAudioPtsUs = -1L
 
     private val smartVideoEncoder = SmartVideoEncoder()
+    private var baseBitrateBps = 0
     private var currentBitrateBps = 0
     private var currentWidth = 1280
     private var currentHeight = 720
     private var activeTargetFps = 30
     private var videoDrainThread: Thread? = null
 
+    // Reusable Bundle to avoid allocations when updating bitrate dynamically
+    private val bitrateParamsBundle = Bundle(1)
+
+    // API 29+ PowerManager thermal listener to prevent overheating during long gaming sessions
+    private var powerManager: PowerManager? = null
+    private var thermalStatusListener: PowerManager.OnThermalStatusChangedListener? = null
+
     private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            // Do NOT stop recording! System screenshots (Power+Vol / gestures) and overlays
+            // briefly trigger visibility changes on Android 14+. Keep capture running smoothly.
+            Log.d(TAG, "Captured content visibility changed: isVisible=$isVisible (recording continues)")
+        }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            // Do NOT abort active recording on transient display/screenshot overlay resize events.
+            Log.d(TAG, "Captured content resized: ${width}x${height} (recording continues)")
+        }
+
         override fun onStop() {
-            Log.w(TAG, "MediaProjection revoked/stopped externally — running safe recovery")
+            Log.w(TAG, "MediaProjection revoked by system — finalizing recording safely")
             if (isRunning.get()) {
                 val summary = stop(recoveredFromInterruption = true)
                 onStoppedUnexpectedly(summary)
@@ -142,9 +172,11 @@ class ScreenRecordingEngine(
             currentWidth = applied.width
             currentHeight = applied.height
             activeTargetFps = applied.fps
-            currentBitrateBps = applied.bitrateMbps * 1_000_000
+            baseBitrateBps = applied.bitrateMbps * 1_000_000
+            currentBitrateBps = baseBitrateBps
 
             val densityDpi = context.resources.displayMetrics.densityDpi
+            // Direct GPU Surface-to-Surface capture with AUTO_MIRROR (zero CPU bitmap copies)
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "ZeroRecorder-Display",
                 applied.width,
@@ -156,9 +188,18 @@ class ScreenRecordingEngine(
                 null
             )
 
+            // Initialize synchronized monotonic clocks
             recordingStartNano.set(System.nanoTime())
+            pauseStartNano.set(0L)
+            totalPausedUs.set(0L)
 
-            // Initialize unified audio mixer (Game + Teammates + Spectral-Isolated Mic)
+            recordingStartElapsedMs.set(SystemClock.elapsedRealtime())
+            pauseStartElapsedMs.set(0L)
+            totalPausedMs.set(0L)
+
+            attachThermalStatusListener()
+
+            // Initialize unified audio mixer (Game + Teammates + ProAudioEngine Near-Field Mic)
             val wantsAnyAudio = s.gameAudioEnabled || s.micEnabled || s.teamVoiceEnabled
             if (wantsAnyAudio) {
                 val mixer = ThreeSourceAudioMixer(
@@ -199,11 +240,7 @@ class ScreenRecordingEngine(
                     activeBitrateMbps = applied.bitrateMbps.toFloat(),
                     codecLabel = appliedCodecLabel,
                     micMuted = s.micMuted,
-                    captureModeLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        "Android Capture Session"
-                    } else {
-                        "Full Display"
-                    },
+                    captureModeLabel = "Full Display",
                     statusBannerMessage = if (prepared.usedFallback) {
                         "Encoder auto-adjusted to ${applied.width}×${applied.height} @ ${applied.fps} FPS for smooth capture."
                     } else it.statusBannerMessage
@@ -218,6 +255,37 @@ class ScreenRecordingEngine(
         }
     }
 
+    private fun attachThermalStatusListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        powerManager = pm
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            if (!isRunning.get() || !settings.adaptiveBitrate) return@OnThermalStatusChangedListener
+            val scale = when (status) {
+                PowerManager.THERMAL_STATUS_NONE,
+                PowerManager.THERMAL_STATUS_LIGHT -> 1.0f
+                PowerManager.THERMAL_STATUS_MODERATE -> 0.80f
+                PowerManager.THERMAL_STATUS_SEVERE -> 0.62f
+                PowerManager.THERMAL_STATUS_CRITICAL,
+                PowerManager.THERMAL_STATUS_EMERGENCY,
+                PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.48f
+                else -> 1.0f
+            }
+            applyAdaptiveBitrateScale(scale)
+            if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
+                RecordingEngineController.update {
+                    it.copy(
+                        thermalWarningMessage = "Thermal protection active: bitrate scaled to ${(scale * 100).roundToInt()}% to prevent overheating."
+                    )
+                }
+            } else if (status <= PowerManager.THERMAL_STATUS_LIGHT) {
+                RecordingEngineController.clearThermalWarning()
+            }
+        }
+        thermalStatusListener = listener
+        runCatching { pm.addThermalStatusListener(listener) }
+    }
+
     fun updateLiveSettings(newSettings: RecorderSettings) {
         settings = newSettings
         audioMixer?.updateSettings(newSettings)
@@ -227,36 +295,54 @@ class ScreenRecordingEngine(
     fun pause() {
         if (!isRunning.get() || isPaused.getAndSet(true)) return
         pauseStartNano.set(System.nanoTime())
+        pauseStartElapsedMs.set(SystemClock.elapsedRealtime())
         audioMixer?.setPaused(true)
-        RecordingEngineController.update { it.copy(phase = RecordingPhase.PAUSED) }
+        RecordingEngineController.update {
+            it.copy(
+                phase = RecordingPhase.PAUSED,
+                elapsedMs = getCurrentElapsedMs()
+            )
+        }
     }
 
     fun resume() {
         if (!isRunning.get() || !isPaused.getAndSet(false)) return
-        val pauseStart = pauseStartNano.getAndSet(0L)
-        if (pauseStart > 0L) {
-            val pausedDeltaUs = (System.nanoTime() - pauseStart) / 1000L
+        val pauseStartNs = pauseStartNano.getAndSet(0L)
+        if (pauseStartNs > 0L) {
+            val pausedDeltaUs = (System.nanoTime() - pauseStartNs) / 1000L
             totalPausedUs.addAndGet(pausedDeltaUs.coerceAtLeast(0L))
         }
+        val pauseStartMs = pauseStartElapsedMs.getAndSet(0L)
+        if (pauseStartMs > 0L) {
+            val pausedDeltaMs = (SystemClock.elapsedRealtime() - pauseStartMs).coerceAtLeast(0L)
+            totalPausedMs.addAndGet(pausedDeltaMs)
+        }
         audioMixer?.setPaused(false)
-        RecordingEngineController.update { it.copy(phase = RecordingPhase.RECORDING) }
+        RecordingEngineController.update {
+            it.copy(
+                phase = RecordingPhase.RECORDING,
+                elapsedMs = getCurrentElapsedMs()
+            )
+        }
     }
 
     /**
-     * Dynamically lowers encoder bitrate on the fly when device heats up or adaptive bitrate triggers.
+     * Dynamically scales hardware encoder KEY_VIDEO_BITRATE relative to baseBitrateBps
+     * when PowerManager thermal status rises or cools down.
      */
     fun applyAdaptiveBitrateScale(scale: Float) {
         if (!isRunning.get() || !settings.adaptiveBitrate) return
         val codec = videoEncoder ?: return
-        val targetBps = (currentBitrateBps * scale.coerceIn(0.45f, 1.0f))
+        val referenceBps = if (baseBitrateBps > 0) baseBitrateBps else currentBitrateBps
+        val targetBps = (referenceBps * scale.coerceIn(0.45f, 1.0f))
             .roundToInt()
             .coerceIn(2_000_000, 40_000_000)
         if (targetBps != currentBitrateBps) {
             runCatching {
-                val params = Bundle().apply {
-                    putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBps)
+                synchronized(bitrateParamsBundle) {
+                    bitrateParamsBundle.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, targetBps)
+                    codec.setParameters(bitrateParamsBundle)
                 }
-                codec.setParameters(params)
                 currentBitrateBps = targetBps
                 RecordingEngineController.update {
                     it.copy(activeBitrateMbps = targetBps / 1_000_000f)
@@ -265,12 +351,19 @@ class ScreenRecordingEngine(
         }
     }
 
+    /**
+     * Strict monotonic elapsed duration derived purely from SystemClock.elapsedRealtime():
+     * elapsedMs = SystemClock.elapsedRealtime() - recordingStartElapsedMs - totalPausedMs
+     */
     fun getCurrentElapsedMs(): Long {
-        val start = recordingStartNano.get()
-        if (start == 0L) return 0L
-        val now = if (isPaused.get() && pauseStartNano.get() > 0L) pauseStartNano.get() else System.nanoTime()
-        val elapsedUs = (now - start) / 1000L - totalPausedUs.get()
-        return (elapsedUs / 1000L).coerceAtLeast(0L)
+        val startMs = recordingStartElapsedMs.get()
+        if (startMs == 0L) return 0L
+        val nowMs = if (isPaused.get() && pauseStartElapsedMs.get() > 0L) {
+            pauseStartElapsedMs.get()
+        } else {
+            SystemClock.elapsedRealtime()
+        }
+        return (nowMs - startMs - totalPausedMs.get()).coerceAtLeast(0L)
     }
 
     fun getEstimatedBytesWritten(): Long = bytesWritten.get()
@@ -371,6 +464,7 @@ class ScreenRecordingEngine(
 
     private fun drainVideoLoop() {
         val codec = videoEncoder ?: return
+        // Single pre-allocated BufferInfo reused for the entire recording (zero GC inside loop)
         val bufferInfo = MediaCodec.BufferInfo()
         var fpsWindowStartNs = System.nanoTime()
         var fpsWindowFrames = 0
@@ -391,10 +485,15 @@ class ScreenRecordingEngine(
                         val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
                         if (outBuf != null && bufferInfo.size > 0 && !isConfig && !isPaused.get()) {
-                            // Compensate presentation time for any paused duration so playback is continuous
-                            val rawElapsedUs = (System.nanoTime() - recordingStartNano.get()) / 1000L -
+                            // Unified monotonic clock (System.nanoTime() / 1000L) shared with AAC audio
+                            val nowNs = System.nanoTime()
+                            val rawElapsedUs = (nowNs - recordingStartNano.get()) / 1000L -
                                 totalPausedUs.get()
-                            val adjustedPtsUs = maxOf(rawElapsedUs, lastVideoPtsUs + 1000L)
+                            val adjustedPtsUs = if (lastVideoPtsUs >= 0L) {
+                                maxOf(rawElapsedUs, lastVideoPtsUs + 1000L)
+                            } else {
+                                rawElapsedUs.coerceAtLeast(0L)
+                            }
                             bufferInfo.presentationTimeUs = adjustedPtsUs.coerceAtLeast(0L)
                             lastVideoPtsUs = bufferInfo.presentationTimeUs
 
@@ -404,7 +503,6 @@ class ScreenRecordingEngine(
 
                             videoFramesEncoded++
                             fpsWindowFrames++
-                            val nowNs = System.nanoTime()
                             val deltaNs = nowNs - fpsWindowStartNs
                             if (deltaNs >= 1_000_000_000L) {
                                 val measuredFps = ((fpsWindowFrames * 1_000_000_000L) / deltaNs).toInt()
@@ -455,8 +553,7 @@ class ScreenRecordingEngine(
             if (trackIdx < 0) return
 
             if (!isVideo) {
-                // Keep exact monotonic sample-clock PTS from AAC encoder; only guard strict monotonicity
-                if (info.presentationTimeUs <= lastAudioPtsUs && lastAudioPtsUs > 0L) {
+                if (lastAudioPtsUs >= 0L && info.presentationTimeUs <= lastAudioPtsUs) {
                     info.presentationTimeUs = lastAudioPtsUs + 1L
                 }
                 lastAudioPtsUs = info.presentationTimeUs
@@ -503,6 +600,15 @@ class ScreenRecordingEngine(
     }
 
     private fun cleanupResources() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val pm = powerManager
+            val listener = thermalStatusListener
+            if (pm != null && listener != null) {
+                runCatching { pm.removeThermalStatusListener(listener) }
+            }
+            thermalStatusListener = null
+            powerManager = null
+        }
         runCatching { mediaProjection.unregisterCallback(projectionCallback) }
         runCatching { virtualDisplay?.release() }; virtualDisplay = null
         runCatching { inputSurface?.release() }; inputSurface = null

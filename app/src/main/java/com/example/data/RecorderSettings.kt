@@ -246,7 +246,7 @@ data class RecorderSettings(
     val micVolume: Float = 1.0f, // 0.0..1.5
     val micGainDb: Float = 0.0f, // -6..+12 dB
     val micMuted: Boolean = false,
-    val micSource: MicAudioSource = MicAudioSource.MIC,
+    val micSource: MicAudioSource = MicAudioSource.VOICE_COMMUNICATION,
 
     // Kept synced with unified Game & Teammates Audio for compatibility
     val teamVoiceEnabled: Boolean = true,
@@ -275,7 +275,8 @@ data class RecorderSettings(
     // Floating Overlay Control
     val floatingControlEnabled: Boolean = false,
     val floatingCompactMode: Boolean = true,
-    val floatingOpacity: Float = 0.88f, // 0.30..1.0
+    val floatingOpacity: Float = 0.90f, // 0.20..1.0 (20%..100%)
+    val floatingLogoScalePercent: Int = 100, // 70..140 (70%..140%)
     val floatingSize: FloatingPanelSize = FloatingPanelSize.SMALL,
     val hideFloatingWhileRecording: Boolean = false,
 
@@ -328,4 +329,17 @@ data class RecorderSettings(
         val mbPerMin = estimatedMbPerMinute().coerceAtLeast(1f)
         return (usableMb / mbPerMin).toInt()
     }
+
+    /**
+     * Floating bubble logo diameter in dp mapped smoothly across 70%..140% -> 38dp..64dp.
+     */
+    fun floatingBubbleDiameterDp(): Float {
+        val clamped = floatingLogoScalePercent.coerceIn(70, 140)
+        return 38f + ((clamped - 70f) / 70f) * 26f
+    }
+
+    /**
+     * Proportional scale multiplier (0.70f..1.40f) for the expanded floating pill & internal timer text.
+     */
+    fun floatingScaleFactor(): Float = floatingLogoScalePercent.coerceIn(70, 140) / 100f
 }

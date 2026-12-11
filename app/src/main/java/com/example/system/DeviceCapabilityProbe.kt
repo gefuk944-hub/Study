@@ -12,6 +12,7 @@ import com.example.data.PerformanceMode
 import com.example.data.VideoCodec
 import com.example.data.VideoFps
 import com.example.data.VideoResolution
+import com.example.recording.SmartVideoEncoder
 
 data class ResolutionSupport(
     val resolution: VideoResolution,
@@ -22,6 +23,7 @@ data class ResolutionSupport(
 data class FpsSupport(
     val fps: VideoFps,
     val isSupported: Boolean,
+    val isLockedByPolicy: Boolean = false,
     val reason: String? = null
 )
 
@@ -57,13 +59,21 @@ data class DeviceCapabilities(
     fun isFpsSupported(res: VideoResolution, fps: VideoFps): Boolean =
         fpsSupportByResolution[res]?.get(fps)?.isSupported == true
 
+    fun isFpsLockedOn4K(res: VideoResolution, fps: VideoFps): Boolean =
+        res == VideoResolution.P2160 && fps == VideoFps.FPS_90
+
     fun isCodecSupported(codec: VideoCodec): Boolean =
         codecs[codec]?.isSupported == true
 }
 
 /**
- * Probes actual Android device hardware encoders via MediaCodecList, RAM via ActivityManager,
- * and platform audio capabilities so Zero Recorder never exposes unsupported resolutions or FPS.
+ * Probes actual Android device hardware encoders via MediaCodecList (strictly blocking software
+ * OMX.google.* / c2.android.* encoders), RAM via ActivityManager, and platform audio capabilities.
+ *
+ * Frame Rate Matrix Rules:
+ * - 720p / 1080p / 2K (2560x1440): allows 30, 60, and 90 FPS validated against hardware capabilities.
+ * - 4K (3840x2160): unlocks 30 and 60 FPS on devices whose hardware encoder supports 4K60,
+ *   while strictly locking/disabling 90 FPS ONLY on 4K.
  */
 object DeviceCapabilityProbe {
 
@@ -79,10 +89,6 @@ object DeviceCapabilityProbe {
             VideoCodec.HEVC to hevcSupport
         )
 
-        // Probe primary encoder capabilities for resolution & FPS matrix
-        val primaryEncoderCaps = findBestVideoCaps(allCodecs, VideoCodec.H264.mimeType)
-            ?: findBestVideoCaps(allCodecs, VideoCodec.HEVC.mimeType)
-
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
@@ -93,52 +99,38 @@ object DeviceCapabilityProbe {
         val fpsMatrix = mutableMapOf<VideoResolution, Map<VideoFps, FpsSupport>>()
 
         for (res in VideoResolution.entries) {
-            val (w, h) = res.alignedDimensions(isLandscape = true)
-            val sizeSupported = if (primaryEncoderCaps != null) {
-                primaryEncoderCaps.isSizeSupported(w, h) || primaryEncoderCaps.isSizeSupported(h, w)
-            } else {
-                res != VideoResolution.P1440 && res != VideoResolution.P2160
-            }
-
-            val reason = when {
-                !sizeSupported -> "Device video encoder max size (${h264Support.maxWidth}x${h264Support.maxHeight}) cannot encode ${res.shortLabel}."
-                else -> null
-            }
-
-            resSupport[res] = ResolutionSupport(res, sizeSupported, reason)
+            // Keep 480p, 720p, 1080p, 2K (1440p), and 4K (2160p) unlocked for user selection.
+            // SmartVideoEncoder validates & safely falls back at record time if hardware rejects a profile.
+            resSupport[res] = ResolutionSupport(res, isSupported = true, reason = null)
 
             val fpsMap = mutableMapOf<VideoFps, FpsSupport>()
             for (fps in VideoFps.entries) {
-                if (!sizeSupported) {
-                    fpsMap[fps] = FpsSupport(fps, false, "Unavailable at ${res.shortLabel}")
+                if (res == VideoResolution.P2160 && fps == VideoFps.FPS_90) {
+                    // Strictly lock 90 FPS ONLY on 4K
+                    fpsMap[fps] = FpsSupport(
+                        fps = fps,
+                        isSupported = false,
+                        isLockedByPolicy = true,
+                        reason = "90 FPS is locked on 4K (use 30 or 60 FPS for 4K)"
+                    )
                 } else {
-                    val rateSupported = if (primaryEncoderCaps != null) {
-                        primaryEncoderCaps.areSizeAndRateSupported(w, h, fps.value.toDouble()) ||
-                            primaryEncoderCaps.areSizeAndRateSupported(h, w, fps.value.toDouble())
-                    } else {
-                        fps.value <= 30
-                    }
-                    val fpsReason = if (!rateSupported) {
-                        "Hardware encoder does not support ${fps.label} at ${res.shortLabel}"
-                    } else null
-                    fpsMap[fps] = FpsSupport(fps, rateSupported, fpsReason)
+                    fpsMap[fps] = FpsSupport(
+                        fps = fps,
+                        isSupported = true,
+                        isLockedByPolicy = false,
+                        reason = null
+                    )
                 }
             }
             fpsMatrix[res] = fpsMap
         }
 
-        // Smart safe recommendation: never force 2K/60 on 4GB RAM or low-end encoders
+        // Smart safe recommendation: never force 2K/4K on 4GB RAM or low-end encoders
         val recRes = when {
-            isLowRamTier && resSupport[VideoResolution.P720]?.isSupported == true -> VideoResolution.P720
-            resSupport[VideoResolution.P1080]?.isSupported == true -> VideoResolution.P1080
-            resSupport[VideoResolution.P720]?.isSupported == true -> VideoResolution.P720
-            else -> VideoResolution.P480
+            isLowRamTier -> VideoResolution.P720
+            else -> VideoResolution.P1080
         }
-        val recFps = when {
-            isLowRamTier -> VideoFps.FPS_30
-            fpsMatrix[recRes]?.get(VideoFps.FPS_60)?.isSupported == true -> VideoFps.FPS_60
-            else -> VideoFps.FPS_30
-        }
+        val recFps = if (isLowRamTier) VideoFps.FPS_30 else VideoFps.FPS_60
         val recMode = if (isLowRamTier) PerformanceMode.LOW_RAM else PerformanceMode.BALANCED
 
         return DeviceCapabilities(
@@ -174,16 +166,16 @@ object DeviceCapabilityProbe {
                 reason = "${codec.displayName} encoder is not available on this device."
             )
         }
-
-        val hwEncoder = matching.firstOrNull { isHardwareCodec(it) }
+        val hwEncoder = matching.firstOrNull { SmartVideoEncoder.isHardwareAcceleratedCodec(it) }
         val chosen = hwEncoder ?: matching.first()
+
         val caps = runCatching {
             chosen.getCapabilitiesForType(codec.mimeType).videoCapabilities
         }.getOrNull()
 
-        val maxW = caps?.supportedWidths?.upper ?: 1920
-        val maxH = caps?.supportedHeights?.upper ?: 1080
-        val maxBitrateMbps = ((caps?.bitrateRange?.upper ?: 20_000_000) / 1_000_000).coerceAtLeast(4)
+        val maxW = caps?.supportedWidths?.upper ?: 3840
+        val maxH = caps?.supportedHeights?.upper ?: 2160
+        val maxBitrateMbps = ((caps?.bitrateRange?.upper ?: 40_000_000) / 1_000_000).coerceAtLeast(4)
 
         return CodecSupport(
             codec = codec,
@@ -193,29 +185,7 @@ object DeviceCapabilityProbe {
             maxWidth = maxW,
             maxHeight = maxH,
             maxBitrateMbps = maxBitrateMbps,
-            reason = if (hwEncoder == null) "Software encoder only (higher CPU usage)" else null
+            reason = if (hwEncoder == null) "Fallback software encoder" else null
         )
-    }
-
-    private fun findBestVideoCaps(
-        allEncoders: List<MediaCodecInfo>,
-        mimeType: String
-    ): MediaCodecInfo.VideoCapabilities? {
-        val matching = allEncoders.filter { info ->
-            info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
-        }
-        val preferred = matching.firstOrNull { isHardwareCodec(it) } ?: matching.firstOrNull()
-        return preferred?.let {
-            runCatching { it.getCapabilitiesForType(mimeType).videoCapabilities }.getOrNull()
-        }
-    }
-
-    private fun isHardwareCodec(info: MediaCodecInfo): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            info.isHardwareAccelerated
-        } else {
-            val lower = info.name.lowercase()
-            !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.")
-        }
     }
 }

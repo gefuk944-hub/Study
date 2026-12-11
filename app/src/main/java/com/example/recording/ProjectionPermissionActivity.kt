@@ -58,7 +58,7 @@ class ProjectionPermissionActivity : ComponentActivity() {
 
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+            mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
         } else {
             mgr.createScreenCaptureIntent()
         }

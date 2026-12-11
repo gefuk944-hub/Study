@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tune
@@ -233,11 +234,25 @@ fun RecordingSettingsScreen(
 
                     GamingCard {
                         // Frame Rate
-                        Text("Frame Rate (FPS)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = TextPrimary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Frame Rate (FPS)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = TextPrimary)
+                            if (settings.resolution == VideoResolution.P2160) {
+                                Text(
+                                    "4K max 60 FPS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(8.dp))
                         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                             VideoFps.entries.forEachIndexed { idx, fps ->
-                                val supported = capabilities.isFpsSupported(settings.resolution, fps)
+                                val isLockedOn4K = capabilities.isFpsLockedOn4K(settings.resolution, fps)
+                                val supported = !isLockedOn4K && capabilities.isFpsSupported(settings.resolution, fps)
                                 SegmentedButton(
                                     selected = settings.fps == fps,
                                     enabled = supported,
@@ -249,13 +264,37 @@ fun RecordingSettingsScreen(
                                         activeContentColor = Color.White,
                                         inactiveContainerColor = CarbonSurfaceHigh,
                                         inactiveContentColor = TextSecondary,
+                                        disabledInactiveContainerColor = CarbonSurfaceHigh.copy(alpha = 0.45f),
+                                        disabledInactiveContentColor = TextMuted.copy(alpha = 0.65f),
                                         activeBorderColor = ElectricBlue,
                                         inactiveBorderColor = CarbonBorder
                                     )
                                 ) {
-                                    Text("${fps.value}")
+                                    if (isLockedOn4K) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = "90 FPS locked on 4K",
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text("${fps.value}")
+                                        }
+                                    } else {
+                                        Text("${fps.value}")
+                                    }
                                 }
                             }
+                        }
+                        if (settings.resolution == VideoResolution.P2160) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                "4K supports 30 & 60 FPS on capable encoders. 90 FPS is locked only on 4K.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
                         }
 
                         Spacer(modifier = Modifier.height(14.dp))

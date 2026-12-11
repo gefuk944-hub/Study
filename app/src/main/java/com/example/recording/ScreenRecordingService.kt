@@ -23,6 +23,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.RecorderSettings
 import com.example.data.SettingsRepository
+import com.example.overlay.FloatingControlService
 import com.example.system.SystemTelemetryMonitor
 import com.example.system.ThermalHealth
 import kotlinx.coroutines.CoroutineScope
@@ -85,6 +86,7 @@ class ScreenRecordingService : Service() {
     private var tickerJob: Job? = null
     private var settingsJob: Job? = null
     private var countdownJob: Job? = null
+    private var lastNotificationSignature: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -169,6 +171,12 @@ class ScreenRecordingService : Service() {
         countdownJob = serviceScope.launch {
             currentSettings = settingsRepository.settingsFlow.first()
 
+            // Reset temporary session dismissal & restore floating overlay if enabled in persistent settings
+            FloatingControlService.restoreIfEnabled(
+                context = applicationContext,
+                floatingSettingEnabled = currentSettings.floatingControlEnabled
+            )
+
             val countdown = currentSettings.countdownSeconds.coerceIn(0, 10)
             if (countdown > 0) {
                 for (sec in countdown downTo 1) {
@@ -226,22 +234,25 @@ class ScreenRecordingService : Service() {
 
     private fun startWatchdogAndTicker() {
         tickerJob?.cancel()
+        lastNotificationSignature = ""
         tickerJob = serviceScope.launch {
             var watchdogTicks = 0
             while (isActive && engine != null) {
                 val activeEngine = engine ?: break
+                val phase = RecordingEngineController.sessionState.value.phase
                 val elapsedMs = activeEngine.getCurrentElapsedMs()
                 val bytes = activeEngine.getEstimatedBytesWritten()
 
-                RecordingEngineController.update {
-                    it.copy(elapsedMs = elapsedMs, estimatedCurrentBytes = bytes)
+                // Strictly advance live elapsedMs every 500ms while actively recording
+                if (phase == RecordingPhase.RECORDING) {
+                    RecordingEngineController.update {
+                        it.copy(elapsedMs = elapsedMs, estimatedCurrentBytes = bytes)
+                    }
+                    refreshNotificationIfChanged()
                 }
 
-                // Refresh notification every second for live timer
-                refreshNotification()
-
-                // Every 5 seconds check storage, max duration limit, and device thermal status
-                if (++watchdogTicks % 5 == 0) {
+                // Every 5 seconds (10 × 500ms) check storage, max duration limit, and battery thermal fallback
+                if (++watchdogTicks % 10 == 0) {
                     val telemetry = SystemTelemetryMonitor.snapshot(
                         applicationContext,
                         currentSettings.autoStopLowStorageMb
@@ -266,7 +277,7 @@ class ScreenRecordingService : Service() {
 
                     if (telemetry.thermalHealth.isWarning) {
                         if (currentSettings.adaptiveBitrate) {
-                            val scale = if (telemetry.thermalHealth == ThermalHealth.CRITICAL) 0.65f else 0.82f
+                            val scale = if (telemetry.thermalHealth == ThermalHealth.CRITICAL) 0.62f else 0.80f
                             activeEngine.applyAdaptiveBitrateScale(scale)
                         }
                         RecordingEngineController.update {
@@ -279,7 +290,7 @@ class ScreenRecordingService : Service() {
                     }
                 }
 
-                delay(1000L)
+                delay(500L)
             }
         }
     }
@@ -379,8 +390,20 @@ class ScreenRecordingService : Service() {
     }
 
     private fun refreshNotification() {
+        val state = RecordingEngineController.sessionState.value
+        lastNotificationSignature = "${state.phase}|${state.formattedTimer}|${state.micMuted}|${state.activeFps}|${"%.1f".format(state.activeBitrateMbps)}"
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun refreshNotificationIfChanged() {
+        val state = RecordingEngineController.sessionState.value
+        val sig = "${state.phase}|${state.formattedTimer}|${state.micMuted}|${state.activeFps}|${"%.1f".format(state.activeBitrateMbps)}"
+        if (sig != lastNotificationSignature) {
+            lastNotificationSignature = sig
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification())
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -394,6 +417,7 @@ class ScreenRecordingService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val isRecording = state.phase == RecordingPhase.RECORDING
         val isPaused = state.phase == RecordingPhase.PAUSED
         val title = when (state.phase) {
             RecordingPhase.PAUSED -> "${getString(R.string.notification_paused_title)} • ${state.formattedTimer}"
@@ -412,6 +436,18 @@ class ScreenRecordingService : Service() {
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(openAppIntent)
+
+        // Sync native Android chronometer with exact monotonic elapsed recording duration
+        if (isRecording) {
+            builder
+                .setUsesChronometer(true)
+                .setShowWhen(true)
+                .setWhen(System.currentTimeMillis() - state.elapsedMs)
+        } else {
+            builder
+                .setUsesChronometer(false)
+                .setShowWhen(false)
+        }
 
         if (currentSettings.notificationControlsEnabled && state.isActiveOrPaused) {
             builder.addAction(

@@ -150,6 +150,15 @@ class ThreeSourceAudioMixer(
 
     private val gameRing = GamePcmRingBuffer(STEREO_FRAME_SHORTS * 10)
 
+    // Pre-allocated reusable buffers for zero GC allocations inside the real-time audio loop
+    private val gameCaptureBuf = ShortArray(STEREO_FRAME_SHORTS)
+    private val gameMixBuf = ShortArray(STEREO_FRAME_SHORTS)
+    private val micMixBuf = ShortArray(AAC_FRAME_SAMPLES)
+    private val mixedShortsBuf = ShortArray(STEREO_FRAME_SHORTS)
+    private val mixedBytesBuf = ByteArray(STEREO_FRAME_SHORTS * 2)
+    private val encoderBufferInfo = MediaCodec.BufferInfo()
+    private val outputCopyInfo = MediaCodec.BufferInfo()
+
     @Volatile private var gameStatus = AudioSourceRuntimeStatus.DISABLED
     @Volatile private var micStatus = AudioSourceRuntimeStatus.DISABLED
     @Volatile private var teamVoiceNote = ""
@@ -220,12 +229,11 @@ class ThreeSourceAudioMixer(
         if (activeMic != null && activeGame != null) {
             gameCaptureThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val buf = ShortArray(STEREO_FRAME_SHORTS)
                 runCatching { activeGame.startRecording() }
                 while (isRunning.get()) {
-                    val read = activeGame.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
+                    val read = activeGame.read(gameCaptureBuf, 0, gameCaptureBuf.size, AudioRecord.READ_BLOCKING)
                     if (read > 0 && !isPaused) {
-                        gameRing.write(buf, read)
+                        gameRing.write(gameCaptureBuf, read)
                     } else if (read < 0) {
                         break
                     }
@@ -300,13 +308,13 @@ class ThreeSourceAudioMixer(
         recordingStartNanoProvider: () -> Long,
         pausedDurationUsProvider: () -> Long
     ) {
-        val gameBuf = ShortArray(STEREO_FRAME_SHORTS)
-        val micBuf = ShortArray(AAC_FRAME_SAMPLES)
-        val mixedShorts = ShortArray(STEREO_FRAME_SHORTS)
-        val mixedBytes = ByteArray(STEREO_FRAME_SHORTS * 2)
+        val gameBuf = gameMixBuf
+        val micBuf = micMixBuf
+        val mixedShorts = mixedShortsBuf
+        val mixedBytes = mixedBytesBuf
 
         val dsp = AudioDspProcessor(SAMPLE_RATE)
-        val bufferInfo = MediaCodec.BufferInfo()
+        val bufferInfo = encoderBufferInfo
 
         val activeMic = proAudioEngine.micAudioRecord
         val activeGame = proAudioEngine.gameAudioRecord
@@ -482,7 +490,7 @@ class ThreeSourceAudioMixer(
 
                 drainEncoder(codec, bufferInfo, endOfStream = false)
 
-                if (telemetryTick++ % 3 == 0) {
+                if (telemetryTick++ % 8 == 0) {
                     emitTelemetry(gameLevel = gameLevel, micLevel = micOutLevel)
                 }
             }
@@ -531,10 +539,13 @@ class ThreeSourceAudioMixer(
                     ) {
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                        val copyInfo = MediaCodec.BufferInfo().apply {
-                            set(bufferInfo.offset, bufferInfo.size, bufferInfo.presentationTimeUs, bufferInfo.flags)
-                        }
-                        onEncodedAudioReady(outBuf, copyInfo)
+                        outputCopyInfo.set(
+                            bufferInfo.offset,
+                            bufferInfo.size,
+                            bufferInfo.presentationTimeUs,
+                            bufferInfo.flags
+                        )
+                        onEncodedAudioReady(outBuf, outputCopyInfo)
                     }
                     codec.releaseOutputBuffer(outIndex, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break

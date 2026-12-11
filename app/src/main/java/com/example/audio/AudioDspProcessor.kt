@@ -43,6 +43,9 @@ class AudioDspProcessor(
 ) {
     private val spectralIsolator = SpectralVoiceIsolator(sampleRate)
 
+    // Pre-allocated working float buffer (reused every AAC frame — zero GC allocations inside loop)
+    private var workBuf = FloatArray(1024)
+
     // 1-pole DC blocker
     private var dcPrevIn = 0f
     private var dcPrevOut = 0f
@@ -124,7 +127,10 @@ class AudioDspProcessor(
         }
 
         var inSumSq = 0.0
-        val work = FloatArray(sampleCount)
+        if (workBuf.size < sampleCount) {
+            workBuf = FloatArray(sampleCount)
+        }
+        val work = workBuf
         val lpAlpha = 0.020f
         var lowEnergySum = 0.0
 

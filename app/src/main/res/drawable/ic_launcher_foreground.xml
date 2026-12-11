@@ -1,8 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/ic_zero_recorder_fg_1795182532902"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Clean geometric off-white (#F4F6F8) "Z" monogram centered inside 66dp safe zone -->
+    <path
+        android:fillColor="#F4F6F8"
+        android:pathData="M32,37 L67,37 L67,44.5 L43.5,65.5 L68,65.5 L68,73 L32,73 L32,65.5 L55.5,44.5 L32,44.5 Z" />
+
+    <!-- Crisp matte crimson (#E53935) recording dot in the top-right corner of the "Z" -->
+    <path
+        android:fillColor="#E53935"
+        android:pathData="M74.5,31 A4.5,4.5 0 1,1 74.49,31 Z" />
+</vector>
